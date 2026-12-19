@@ -1,0 +1,15 @@
+# 构建产物
+core/build/
+core/build32/
+*.exe
+*.o
+*.a
+*.dll
+*.pdb
+*.lib
+__pycache__/
+*.pyc
+
+# 本机临时
+.vscode/
+*.log
