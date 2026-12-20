@@ -1,0 +1,227 @@
+// json_min.impor —— 纯 Impor 手写的 JSON 解析器（不用内建 json_parse）
+// 目的：验证这门语言能不能写完一个真实程序，卡住的地方就是语言债。
+// 用法： imp.exe json_min.impor  样本.json
+
+var src = ""
+var pos = 0
+var n = 0
+
+def perr(msg)
+    raise "JSON 第 " + str(pos) + " 个字符：" + msg
+
+def skip_ws()
+    global pos
+    while pos < n
+        var c = src[pos]
+        if c == " " or c == "\n" or c == "\r" or c == "\t"
+            set pos = pos + 1
+        else
+            return
+
+def hexval(c)
+    var o = ord(c)
+    if o >= 48 and o <= 57
+        return o - 48
+    if o >= 65 and o <= 70
+        return o - 55
+    if o >= 97 and o <= 102
+        return o - 87
+    perr("\\u 后面不是十六进制字符：" + c)
+    return 0
+
+def parse_string()
+    global pos
+    set pos = pos + 1
+    sbtrunc(0, 0)
+    while true
+        if pos >= n
+            perr("字符串没有闭合")
+        var c = src[pos]
+        if c == "\""
+            set pos = pos + 1
+            return sbtext(0)
+        if c == "\\"
+            set pos = pos + 1
+            if pos >= n
+                perr("转义符后面没有内容")
+            var e = src[pos]
+            if e == "n"
+                sbadd(0, "\n")
+            elif e == "t"
+                sbadd(0, "\t")
+            elif e == "r"
+                sbadd(0, "\r")
+            elif e == "b"
+                sbadd(0, chr(8))
+            elif e == "f"
+                sbadd(0, chr(12))
+            elif e == "\""
+                sbadd(0, "\"")
+            elif e == "\\"
+                sbadd(0, "\\")
+            elif e == "/"
+                sbadd(0, "/")
+            elif e == "u"
+                var code = 0
+                var k = 0
+                while k < 4
+                    set pos = pos + 1
+                    set code = code * 16 + hexval(src[pos])
+                    set k = k + 1
+                sbadd(0, chr(code))
+            else
+                perr("不认识的转义 \\" + e)
+            set pos = pos + 1
+        else
+            sbadd(0, c)
+            set pos = pos + 1
+
+def parse_number()
+    global pos
+    var start = pos
+    if src[pos] == "-"
+        set pos = pos + 1
+    while pos < n
+        var c = src[pos]
+        if (c >= "0" and c <= "9") or c == "." or c == "e" or c == "E" or c == "+" or c == "-"
+            set pos = pos + 1
+        else
+            break
+    var txt = src[start:pos]
+    if txt == "" or txt == "-"
+        perr("数字格式不对")
+    return to_num(txt)
+
+def parse_array()
+    global pos
+    set pos = pos + 1
+    var arr = []
+    skip_ws()
+    if pos < n and src[pos] == "]"
+        set pos = pos + 1
+        return arr
+    while true
+        set arr = arr + [parse_value()]
+        skip_ws()
+        if pos < n and src[pos] == ","
+            set pos = pos + 1
+            continue
+        if pos < n and src[pos] == "]"
+            set pos = pos + 1
+            return arr
+        perr("数组里缺 , 或 ]")
+
+def parse_object()
+    global pos
+    set pos = pos + 1
+    var obj = {}
+    skip_ws()
+    if pos < n and src[pos] == "}"
+        set pos = pos + 1
+        return obj
+    while true
+        skip_ws()
+        if pos >= n
+            perr("对象没有闭合")
+        if src[pos] != "\""
+            perr("对象的键必须是带引号的字符串")
+        var key = parse_string()
+        skip_ws()
+        if pos >= n or src[pos] != ":"
+            perr("键 " + key + " 后面缺冒号")
+        set pos = pos + 1
+        set obj[key] = parse_value()
+        skip_ws()
+        if pos < n and src[pos] == ","
+            set pos = pos + 1
+            continue
+        if pos < n and src[pos] == "}"
+            set pos = pos + 1
+            return obj
+        perr("对象里缺 , 或 }")
+
+def parse_value()
+    skip_ws()
+    if pos >= n
+        perr("内容意外结束")
+    var c = src[pos]
+    if c == "{"
+        return parse_object()
+    if c == "["
+        return parse_array()
+    if c == "\""
+        return parse_string()
+    if c == "t" and src[pos:pos + 4] == "true"
+        set pos = pos + 4
+        return true
+    if c == "f" and src[pos:pos + 5] == "false"
+        set pos = pos + 5
+        return false
+    if c == "n" and src[pos:pos + 4] == "null"
+        set pos = pos + 4
+        return nil
+    return parse_number()
+
+def parse(text)
+    global src
+    global pos
+    global n
+    set src = text
+    set pos = 0
+    set n = len(text)
+    var v = parse_value()
+    skip_ws()
+    if pos < n
+        perr("解析结束后还有多余内容：" + src[pos:pos + 12])
+    return v
+
+// ---------- 对拍：和语言自带的 json_parse 比 ----------
+def same(a, b)
+    var ta = type(a)
+    var tb = type(b)
+    if ta != tb
+        return false
+    if ta == "dict"
+        if len(a) != len(b)
+            return false
+        for k in a
+            if not (k in b)
+                return false
+            if not same(a[k], b[k])
+                return false
+        return true
+    if ta == "list"
+        if len(a) != len(b)
+            return false
+        var j = 0
+        while j < len(a)
+            if not same(a[j], b[j])
+                return false
+            set j = j + 1
+        return true
+    return a == b
+
+var sample = "{\"名字\":\"Impor\",\"版本\":5.17,\"稳定\":true,\"空\":null,\"标签\":[\"中文\",\"快\",\"审计\"],\"嵌套\":{\"a\":[1,2,{\"b\":-3.5}]},\"转义\":\"行1\\n行2\\t制表\"}"
+
+var mine = parse(sample)
+var oracle = json_parse(sample)
+
+print("我自己解析： " + json_dump(mine))
+print("自带解析：   " + json_dump(oracle))
+print("结构一致：   " + str(same(mine, oracle)))
+
+var path = "C:\\Users\\41482\\Doubao\\chats\\2026-12-19\\new-chat-10\\sample.json"
+if file_exists(path)
+    var big = read_file(path)
+    var t0 = now_ms()
+    var v = parse(big)
+    var t1 = now_ms()
+    var o = json_parse(big)
+    var t2 = now_ms()
+    print("文件 " + str(len(big)) + " 字节：手写 " + str(t1 - t0) + " ms / 自带 " + str(t2 - t1) + " ms")
+    print("文件解析一致：" + str(same(v, o)))
+
+try
+    parse("{\"a\": 1,}")
+catch e
+    print("错误路径：" + str(e))
