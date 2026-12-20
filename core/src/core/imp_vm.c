@@ -66,6 +66,13 @@ typedef struct {
     ImpVmStats  stats;
     char        err[1024];   /* 六段式错误要装「原因+为什么+修复+文档」四段，256 字节不够 */
     int         err_reported;/* 这条错已经打印过：同一条错只印一次 */
+    /* 2026-12-19：错误的结构化副本。宿主（imp_embed）不能靠正则去抠 err[]
+     * 里的中文，那等于把文案当协议——文案一改，宿主静默失效。 */
+    char        err_code[8];
+    int         err_line;
+    char        err_exc[24];
+    char        err_why[288];
+    char        err_fix[288];
     int         line;        /* 当前指令所在行：给下标的越界/缺键/缺属性报错定位 */
     ImpV        default_init;/* __init__ 默认实现；注册为 GC 根：imp_gc_add_root(&g_vm.default_init) */
     TryFrame    try_[128];   /* 异常处理器栈（原 g_vm.try_） */
@@ -394,7 +401,12 @@ static uint32_t rd32(const uint8_t *p)
 }
 
 const char *imp_vm_last_error(void) { return g_vm.err; }
-void imp_vm_clear_error(void) { g_vm.err[0] = 0; g_vm.err_reported = 0; }
+void imp_vm_clear_error(void) { g_vm.err[0] = 0; g_vm.err_reported = 0; g_vm.err_code[0] = 0; }
+const char *imp_vm_error_code(void) { return g_vm.err_code; }
+int         imp_vm_error_line(void) { return g_vm.err_line; }
+const char *imp_vm_error_exc(void)  { return g_vm.err_exc; }
+const char *imp_vm_error_why(void)  { return g_vm.err_why; }
+const char *imp_vm_error_fix(void)  { return g_vm.err_fix; }
 
 /* 跨线程错误注入（imp_thread.c 的 join 用）。
  * 子线程自己 vm_error 时已经 report_err 打印过一次，这里把 err_reported 置 1，
@@ -403,6 +415,7 @@ void imp_vm_set_error(const char *msg)
 {
     if (!msg || !msg[0]) return;
     g_vm.err[0] = 0;
+    g_vm.err_code[0] = 0;   /* 注入的是纯文本，没有码可说 —— 别让上一条的码冒充这条 */
     snprintf(g_vm.err, sizeof(g_vm.err), "%s", msg);
     g_vm.err_reported = 1;
 }
@@ -457,6 +470,12 @@ static void set_rt_error(int line, const char *exc, const char *code,
              "  修复： %s\n"
              "  文档： docs/errors.md#%s",
              line, exc, what, code, why, fix, code);
+    /* 同一套字段再存一份结构化的：文本给人看，结构给宿主 / 给编辑器 */
+    snprintf(g_vm.err_code, sizeof(g_vm.err_code), "%s", code ? code : "");
+    g_vm.err_line = line;
+    snprintf(g_vm.err_exc, sizeof(g_vm.err_exc), "%s", exc ? exc : "");
+    snprintf(g_vm.err_why, sizeof(g_vm.err_why), "%s", why ? why : "");
+    snprintf(g_vm.err_fix, sizeof(g_vm.err_fix), "%s", fix ? fix : "");
 }
 
 ImpV imp_vm_globals(void) { return g_globals; }
@@ -491,6 +510,80 @@ static const struct { const char *alias; const char *target; } g_bi_alias[] = {
     { NULL, NULL }
 };
 
+/* ---------- 名字笔误提示（E1008） ----------
+ * 原来只说「检查拼写」，可真正的答案常常是「这个能力在扩展包里、名字叫别的」：
+ * keys() 不存在，list_has / arrfind 在。这里对主表、别名表、扩展包三处名字
+ * 各做一次编辑距离匹配，命中就追加「相近的名字」，把猜变成看。
+ * 与浏览器审计层 playground/audit.js 的 closest() 同一套口径：短名字只认 1 步。 */
+static int hint_dist(const char *a, size_t n, const char *b, size_t m)
+{
+    int prev[48], cur[48];
+    size_t i, j;
+    if (n >= 48 || m >= 48) return 99;
+    for (j = 0; j <= m; j++) prev[j] = (int)j;
+    for (i = 1; i <= n; i++) {
+        int d1, d2, d3, best;
+        cur[0] = (int)i;
+        for (j = 1; j <= m; j++) {
+            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            d1 = prev[j] + 1;
+            d2 = cur[j - 1] + 1;
+            d3 = prev[j - 1] + cost;
+            best = d1 < d2 ? d1 : d2;
+            cur[j] = best < d3 ? best : d3;
+        }
+        for (j = 0; j <= m; j++) prev[j] = cur[j];
+    }
+    return prev[m];
+}
+
+typedef struct { const char *n; int d; } ImpHintHit;
+
+static void hint_try(const char *cand, const char *name, size_t len, int limit,
+                     ImpHintHit *hits, int *nh)
+{
+    int d, k;
+    size_t cl;
+    if (!cand || !cand[0]) return;
+    cl = strlen(cand);
+    if (cl == len && memcmp(cand, name, len) == 0) return;   /* 就是它自己 */
+    d = hint_dist(name, len, cand, cl);
+    if (d > limit) return;
+    for (k = 0; k < *nh; k++)
+        if (strcmp(hits[k].n, cand) == 0) return;            /* 同名（别名撞主表） */
+    if (*nh < 8) { hits[*nh].n = cand; hits[*nh].d = d; (*nh)++; }
+}
+
+static void name_hint(const char *name, size_t len, char *buf, size_t cap)
+{
+    ImpHintHit hits[8];
+    int nh = 0, i, j, k;
+    int limit = (len >= 5) ? 2 : 1;
+    size_t used;
+    int pk = imp_bi_pack_count();
+
+    for (i = 0; i < BI_COUNT; i++) hint_try(g_bi_names[i], name, len, limit, hits, &nh);
+    for (i = 0; g_bi_alias[i].alias; i++) {
+        hint_try(g_bi_alias[i].alias, name, len, limit, hits, &nh);
+        hint_try(g_bi_alias[i].target, name, len, limit, hits, &nh);
+    }
+    for (i = 0; i < pk; i++) hint_try(imp_bi_pack_name(i), name, len, limit, hits, &nh);
+    if (!nh) return;
+    /* 按距离插排，最多列三个 */
+    for (i = 1; i < nh; i++) {
+        ImpHintHit t = hits[i];
+        for (j = i - 1; j >= 0 && hits[j].d > t.d; j--) hits[j + 1] = hits[j];
+        hits[j + 1] = t;
+    }
+    used = strlen(buf);
+    if (used + 32 >= cap) return;
+    snprintf(buf + used, cap - used, "\n  相近的名字：");
+    for (k = 0; k < nh && k < 3; k++) {
+        used = strlen(buf);
+        if (used + 40 >= cap) break;
+        snprintf(buf + used, cap - used, "%s%s", k ? "、" : "", hits[k].n);
+    }
+}
 ImpV imp_builtin_lookup(const char *name, size_t len)
 {
     int i;
@@ -4227,10 +4320,16 @@ L_LOAD_GLOBAL: {
         /* 读未定义的名字给 nil，是「拼错了也照样跑」的根源：之后的比较、判断
          * 都会把 nil 当成"没有"继续走，错误点离真正的笔误可能隔几十行。 */
         g_vm.line = VM_LINE();
-        set_rt_error(g_vm.line, "NameError", "E1008",
-                     "这个名字在当前位置没有任何定义（不是全局、不是内建、不是模块成员）。",
-                     "检查拼写，并确认赋值语句在读取之前已经执行过（顶层赋值要写在用它的代码上面）。",
-                     "名字未定义：%s", imp_str_data(name));
+            {
+            char hintbuf[384];
+            snprintf(hintbuf, sizeof hintbuf,
+                     "检查拼写，并确认赋值语句在读取之前已经执行过（顶层赋值要写在用它的代码上面）。");
+            name_hint(imp_str_data(name), imp_str_bytes(name), hintbuf, sizeof hintbuf);
+            set_rt_error(g_vm.line, "NameError", "E1008",
+                         "这个名字在当前位置没有任何定义（不是全局、不是内建、不是模块成员）。",
+                         hintbuf,
+                         "名字未定义：%s", imp_str_data(name));
+            }
         goto vm_error;
     }
     PUSH(out);
