@@ -1,4 +1,7 @@
 # imporc_core —— ImporC 核心（C 语言实现的新核心）
+> **English?** Start here: [README.en.md](README.en.md) — what Impor is, what it ships, and what it honestly does not do yet.
+
+
 
 目标：把 Impor 的核心从「Python 解释器 + 生成 C」改造成「C 核心 + C 后端」，
 核心 C 代码规模对齐 CPython（手写约 35 万行 / 含生成约 50 万行）。
